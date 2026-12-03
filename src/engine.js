@@ -136,28 +136,33 @@ class Project {
 
   // One job at a time per table. A job that never settles would block the table for good (seen
   // 2026-10-06: no error, no log line, every later sync queued behind it), so after stallMs the
-  // queue gives up on it, logs it, flags the table and moves on.
+  // queue gives up on it, aborts its signal so late completions can't overlap the next sync,
+  // logs it, flags the table and moves on.
   enqueue(table, fn) {
     const next = (this.queues[table] ?? Promise.resolve()).then(() => {
+      const ac = new AbortController()
       let timer
       const stalled = new Promise(resolve => {
         timer = setTimeout(() => {
+          ac.abort(new Error('stalled'))
           this.log({ table, type: 'stalled', afterMs: this.stallMs })
           this.set(table, { state: 'attention', reason: `A sync ran for over ${Math.round(this.stallMs / 60000)} minutes and was abandoned. The next one starts fresh.` })
           resolve()
         }, this.stallMs)
       })
-      return Promise.race([Promise.resolve().then(fn), stalled]).finally(() => clearTimeout(timer))
+      return Promise.race([Promise.resolve().then(() => fn(ac.signal)), stalled]).finally(() => clearTimeout(timer))
     })
     this.queues[table] = next.catch(() => {})
     return next
   }
 
   sync(table, opts) {
-    const run = () => this.enqueue(table, () => {
-      if (this.stopped) return
+    const run = () => this.enqueue(table, signal => {
+      if (this.stopped || signal?.aborted) return
       delete this.pending[table] // starting now: a fresh request queues its own run behind this one, it doesn't merge into this one
-      return this.syncTable(table, opts).catch(e => this.set(table, { state: 'paused', reason: e.message }))
+      return this.syncTable(table, { ...opts, signal }).catch(e => {
+        if (!signal?.aborted) this.set(table, { state: 'paused', reason: e.message })
+      })
     })
     if (opts) return run() // an explicit call (confirming a delete/wipe) always gets its own run
     // Plain autosyncs (debounce, the 30s poll) coalesce while queued; once running, a fresh request queues one more behind it.
@@ -169,7 +174,7 @@ class Project {
     this.onChange()
   }
 
-  async syncTable(table, { confirmDeletes = false } = {}) {
+  async syncTable(table, { confirmDeletes = false, signal } = {}) {
     const { columns } = this.schema[table]
     const file = this.file(table)
     const snap = coerceRows(readJson(this.snapFile(table), []), columns).rows // compare under the current columns, not whatever shape it was saved with
@@ -225,10 +230,12 @@ class Project {
     try {
       fetched = await withTimeout(this.remote.fetchAll(table))
     } catch (e) {
+      if (signal?.aborted) return
       this.savePendingInserts(table, matched)
       const { push } = diff(snap, local.rows, snap)
       return this.set(table, { state: 'offline', reason: e.message, warnings, pending: push.inserts.length + push.updates.length + push.deletes.length })
     }
+    if (signal?.aborted) return
     const remote = coerceRows(fetched, columns).rows
 
     const d = diff(snap, local.rows, remote, { localMtime: statBefore ? statBefore.mtimeMs : 0 })
@@ -260,19 +267,19 @@ class Project {
       }
     }
     for (const row of d.push.inserts) {
-      if (networkError) break
+      if (networkError || signal?.aborted) break
       if (row.id == null && locked) continue // new rows wait for Excel to close, so their id can be written back
       const result = await attempt(row, () => this.remote.upsert(table, noNulls(row)))
       if (result) { const r = canon(result); inserted.set(row, r); saved.push(r) }
     }
     for (const row of d.push.updates) {
-      if (networkError) break
+      if (networkError || signal?.aborted) break
       const result = await attempt(row, () => this.remote.upsert(table, row))
       if (result) { saved.push(canon(result)); logLost('overwritten', row.id) }
     }
     const failedDeletes = new Set() // keep these out of the file and the snapshot's view, so the delete retries next sync
     for (const id of d.push.deletes) {
-      if (networkError) break
+      if (networkError || signal?.aborted) break
       if (await attempt({ id }, () => this.remote.remove(table, id).then(() => true))) {
         saved.push({ id, _deleted: true })
         logLost('deleted', id)
@@ -280,6 +287,7 @@ class Project {
         failedDeletes.add(String(id))
       }
     }
+    if (signal?.aborted) return
 
     if (networkError) {
       // Some of this may have already reached Supabase (e.g. an insert, before an update hung).
@@ -370,6 +378,7 @@ class Project {
   }
 
   writeSchemaMd() {
+    if (!this.schema) return
     const lines = [
       `# ${this.name}`, '',
       'Each file here is a Supabase table. Edit it and save; the change reaches Supabase within seconds.', '',
@@ -442,6 +451,21 @@ Project.prototype.approval = function () {
   const asked = this.config.approve || readJson(path.join(this.meta, 'config.json'), {}).approve
   if (asked && !Project.approvalOn(this.name)) Project.setApproval(this.name, true)
   return Project.approvalOn(this.name)
+}
+// Turning approval off from the menu bar must also clear .sync/config.json's approve flag,
+// otherwise the very next writeSchemaMd() / approval() check flips it right back on.
+Project.prototype.setApproval = function (on) {
+  Project.setApproval(this.name, on)
+  if (!on) {
+    delete this.config.approve
+    const configPath = path.join(this.meta, 'config.json')
+    const disk = readJson(configPath, null)
+    if (disk?.approve) {
+      delete disk.approve
+      writeJson(configPath, disk)
+    }
+  }
+  this.writeSchemaMd()
 }
 
 module.exports = { Project, ROOT }

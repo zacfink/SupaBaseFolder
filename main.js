@@ -199,7 +199,12 @@ else app.whenReady().then(() => {
     // the only way to turn approval off: the agent can edit the folder, not this menu
     { label: 'Require approval', enabled: state().length > 0, submenu: state().map(p => ({
       label: p.name, type: 'checkbox', checked: Project.approvalOn(p.name),
-      click: item => { Project.setApproval(p.name, item.checked); projects.get(p.name)?.writeSchemaMd(); refresh() },
+      click: item => {
+        const proj = projects.get(p.name)
+        if (proj) proj.setApproval(item.checked)
+        else Project.setApproval(p.name, item.checked)
+        refresh()
+      },
     })) },
     { type: 'separator' },
     { label: 'Disconnect a project', enabled: state().length > 0, submenu: state().map(p => ({
