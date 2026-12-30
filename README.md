@@ -101,8 +101,8 @@ flag inside the agent's folder could be flipped by a poisoned row.)
 
 ## How it handles the hard parts
 
-- **Both sides changed the same row.** The newer edit wins. The other version goes to the log, and the Activity
-  list restores it in one click. Different rows never conflict.
+- **Both sides changed the same row.** The newer edit wins, going by the table's `updated_at` column. Without that
+  column, your file wins. The other version goes to the log, and the Activity list restores it in one click. Different rows never conflict.
 - **Offline.** Saves queue up, the menu bar shows something like "Offline · 3 waiting", and everything syncs on
   reconnect.
 - **The file is open in Excel.** Incoming changes wait until you close it.
@@ -142,3 +142,7 @@ files, a SQL inbox for agents, auth users, storage buckets, and new projects. Ad
 away; destructive ones wait for a human to approve them.
 
 <p align="center"><sub>Built with Electron, supabase-js and SheetJS.</sub></p>
+
+## License
+
+[MIT](LICENSE).
